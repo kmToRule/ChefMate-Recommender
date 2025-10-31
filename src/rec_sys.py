@@ -1,79 +1,84 @@
 import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity  
-from ingredient_parser import ingredient_parser
+import numpy as np
 import pickle
-import config 
+import os
+from sklearn.metrics.pairwise import cosine_similarity
+from sentence_transformers import SentenceTransformer
+from src.ingredient_parser import ingredient_parser
+import src.config as config
 import unidecode, ast
 
-# Top-N recomendations order by score
-def get_recommendations(N, scores):
-    # load in recipe dataset 
-    df_recipes = pd.read_csv(config.PARSED_PATH)
-    # order the scores with and filter to get the highest N scores
-    top = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:N]
-    # create dataframe to load in recommendations 
-    recommendation = pd.DataFrame(columns = ['recipe', 'ingredients', 'score', 'url'])
-    count = 0
-    for i in top:
-        recommendation.at[count, 'recipe'] = title_parser(df_recipes['recipe_name'][i])
-        recommendation.at[count, 'ingredients'] = ingredient_parser_final(df_recipes['ingredients'][i])
-        recommendation.at[count, 'url'] = df_recipes['recipe_urls'][i]
-        recommendation.at[count, 'score'] = "{:.3f}".format(float(scores[i]))
-        count += 1
-    return recommendation
-
-# neaten the ingredients being outputted 
+# Clean up recipe text
 def ingredient_parser_final(ingredient):
     if isinstance(ingredient, list):
         ingredients = ingredient
     else:
+        import ast
         ingredients = ast.literal_eval(ingredient)
-    
-    ingredients = ','.join(ingredients)
-    ingredients = unidecode.unidecode(ingredients)
-    return ingredients
+    return unidecode.unidecode(', '.join(ingredients))
 
 def title_parser(title):
-    title = unidecode.unidecode(title)
-    return title 
+    return unidecode.unidecode(title)
 
-def RecSys(ingredients, N=5):
+# Load TF-IDF model + encodings
+with open(config.TFIDF_MODEL_PATH, 'rb') as f:
+    tfidf = pickle.load(f)
+
+with open(config.TFIDF_ENCODING_PATH, 'rb') as f:
+    tfidf_encodings = pickle.load(f)
+
+# Load parsed recipes dataset
+df_recipes = pd.read_csv(config.PARSED_PATH)
+
+# Initialize SentenceTransformer
+sbert_model = SentenceTransformer("all-MiniLM-L6-v2")
+
+# Create/load SBERT embeddings
+SBERT_EMBED_PATH = os.path.join("models", "sbert_embeddings.npy")
+
+if not os.path.exists(SBERT_EMBED_PATH):
+    print("⚙️ Creating SentenceTransformer embeddings...")
+    texts = df_recipes["ingredients"].astype(str).tolist()
+    sbert_embeddings = sbert_model.encode(texts, show_progress_bar=True)
+    np.save(SBERT_EMBED_PATH, sbert_embeddings)
+else:
+    sbert_embeddings = np.load(SBERT_EMBED_PATH)
+
+# Combine results & recommend
+def RecSys(ingredients, N=5, alpha=0.6):
     """
-    The reccomendation system takes in a list of ingredients and returns a list of top 5 
-    recipes based of of cosine similarity. 
-    :param ingredients: a list of ingredients
-    :param N: the number of reccomendations returned 
-    :return: top 5 reccomendations for cooking recipes
+    Hybrid Recipe Recommendation System
+    - Combines TF-IDF lexical similarity + SentenceTransformer semantic similarity
+    - alpha controls weight of SBERT (0.6 = 60% semantic, 40% TF-IDF)
     """
 
-    # load in tdidf model and encodings 
-    with open(config.TFIDF_ENCODING_PATH, 'rb') as f:
-        tfidf_encodings = pickle.load(f)
-
-    with open(config.TFIDF_MODEL_PATH, "rb") as f:
-        tfidf = pickle.load(f)
-
-    # parse the ingredients using my ingredient_parser 
-    try: 
+    # Parse ingredients
+    try:
         ingredients_parsed = ingredient_parser(ingredients)
     except:
         ingredients_parsed = ingredient_parser([ingredients])
-    
-    # use our pretrained tfidf model to encode our input ingredients
+
+    # TF-IDF encoding
     ingredients_tfidf = tfidf.transform([ingredients_parsed])
+    tfidf_sim = cosine_similarity(ingredients_tfidf, tfidf_encodings).flatten()
 
-    # calculate cosine similarity between actual recipe ingreds and test ingreds
-    cos_sim = map(lambda x: cosine_similarity(ingredients_tfidf, x), tfidf_encodings)
-    scores = list(cos_sim)
+    # SBERT encoding
+    sbert_query = sbert_model.encode([ingredients_parsed])
+    sbert_sim = cosine_similarity(sbert_query, sbert_embeddings).flatten()
 
-    # Filter top N recommendations 
-    recommendations = get_recommendations(N, scores)
-    return recommendations
+    # Hybrid score
+    hybrid_score = alpha * sbert_sim + (1 - alpha) * tfidf_sim
+
+    # Top-N recommendations
+    top_idx = hybrid_score.argsort()[-N:][::-1]
+    recs = df_recipes.iloc[top_idx].copy()
+    recs["score"] = hybrid_score[top_idx]
+    recs["recipe"] = recs["recipe_name"].apply(title_parser)
+    recs["ingredients"] = recs["ingredients"].apply(ingredient_parser_final)
+
+    return recs[["recipe", "score", "ingredients", "recipe_urls"]].rename(columns={"recipe_urls": "url"})
 
 if __name__ == "__main__":
-    # test ingredients
-    test_ingredients = "pasta, tomato, onion"
-    recs = RecSys(test_ingredients)
-    print(recs.score)
-
+    test = "pasta, tomato, onion"
+    result = RecSys(test)
+    print(result)
